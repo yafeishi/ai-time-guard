@@ -12,10 +12,11 @@ AI Time Guard - Mac 菜单栏应用
 - 使用数据持久化，每日自动重置
 """
 
-from event_reminders import EventReminders
+from event_reminders import DEFAULT_EVENT_PREFERENCES, EventReminders
 from camera_monitor import CameraService
 from away_screen import AwayScreenSession
 from system_lock import SecureAwayLock
+from device_sync import DeviceSync, atomic_json, sum_daily
 
 import rumps
 import psutil
@@ -101,6 +102,14 @@ DEFAULT_CONFIG = {
     "countdown_duration_seconds": 180,# 菜单内倒计时时长（秒），记住用户上次选择
 }
 
+SYNC_CONFIG_KEYS = (
+    'daily_limit_minutes', 'warning_at_percent', 'remind_interval_minutes',
+    'periodic_alert_minutes', 'periodic_alert_enabled', 'check_interval_seconds',
+    'strict_mode', 'theme', 'stand_up_interval_minutes', 'stand_up_title_mode',
+    'countdown_duration_seconds', 'event_schedule_enabled', 'camera_blink_target', 'camera_away_seconds',
+)
+CONFIG_LOCK = threading.RLock()
+
 
 # ─── 工具函数 ─────────────────────────────────────────────
 
@@ -132,9 +141,8 @@ def load_config():
 
 
 def save_config(config):
-    ensure_config_dir()
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
+    with CONFIG_LOCK:
+        atomic_json(CONFIG_FILE, config)
 
 
 # POST /api/config 数值项的合理范围（min, max）
@@ -232,9 +240,35 @@ def record_stand_up_event(kind):
 
 
 def stand_up_summary(date_str):
-    day = load_stand_up_history().get(date_str, {})
+    day = report_standing_history().get(date_str, {})
     return {"reminder_count": len(day.get("reminders", [])),
             "stood_up_count": len(day.get("stood_up", [])), **day}
+
+
+def remote_results(kind):
+    sync = getattr(_app_instance, 'device_sync', None)
+    return [snapshot[kind] for snapshot in sync.results.values() if kind in snapshot] if sync else []
+
+
+def report_standing_history():
+    history = load_stand_up_history()
+    for source in remote_results('standing'):
+        for day, row in source.items():
+            target = history.setdefault(day, {})
+            for kind, stamps in row.items():
+                target[kind] = sorted(set(target.get(kind, ())) | set(stamps))
+    return history
+
+
+def report_ai_history(today_key):
+    if _app_instance:
+        history = dict(_app_instance.history)
+        live_day = getattr(_app_instance, 'today_key', today_key)
+        history[live_day] = {'total': _app_instance.today_seconds, 'tools': _app_instance.today_tools}
+    else:
+        history = load_history()
+    sources = remote_results('ai')
+    return sum_daily(history, sources, ('total',)) if sources else history
 
 
 # ── NSColor 工厂：用名字解析为 NSColor 实例（无 AppKit 时全为 None） ──
@@ -941,6 +975,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         global _app_instance
+        if urlparse(self.path).path == '/api/sync':
+            self.handle_sync()
+            return
         if urlparse(self.path).path == '/api/camera/diagnostics':
             if _app_instance and hasattr(_app_instance, 'camera'):
                 self.send_json_response(_app_instance.camera.diagnostics())
@@ -953,7 +990,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
                 return
             try:
                 query = parse_qs(urlparse(self.path).query)
-                self.send_json_response(_app_instance.camera.blink_details(query.get('date', [None])[0], query.get('page', [1])[0]))
+                self.send_json_response(_app_instance.camera.blink_details(
+                    query.get('date', [None])[0], query.get('page', [1])[0],
+                    remote_results('blink'), remote_results('camera')))
             except (ValueError, OverflowError):
                 self.send_json_response({'error': '日期或页码无效'}, status=400)
             return
@@ -964,13 +1003,28 @@ class ReportHandler(SimpleHTTPRequestHandler):
                     state['security'] = _app_instance.secure_lock.snapshot()
                     if _app_instance.secure_lock.blocking and (_app_instance.config.get('camera_away_system_lock') or _app_instance.secure_lock.pending or _app_instance.secure_lock.lock_seen):
                         state['status'] = 'system_locked'
+                sources = remote_results('camera')
+                if sources:
+                    today = str(date.today())
+                    state['history'] = sum_daily(state['history'], sources,
+                                                 ('blinks', 'observed_seconds', 'blink_exercises'))
+                    for source in sources:
+                        row = source.get(today, {})
+                        state['today_blinks'] += row.get('blinks', 0)
+                        state['today_observed_seconds'] += row.get('observed_seconds', 0)
+                        state['today_exercises'] += row.get('blink_exercises', 0)
                 self.send_json_response(state)
             else:
                 self.send_json_response({'error': '应用未运行'}, status=503)
             return
         if urlparse(self.path).path == '/api/events':
             if _app_instance and hasattr(_app_instance, 'events'):
-                self.send_json_response({**_app_instance.events.snapshot(), 'on_duty': _app_instance.config.get('work_on_duty', True)})
+                data = _app_instance.events.snapshot()
+                sources = remote_results('events')
+                if sources:
+                    data['history'] = sorted((row for source in [data['history'], *sources] for row in source),
+                                             key=lambda row: row['time'])
+                self.send_json_response({**data, 'on_duty': _app_instance.config.get('work_on_duty', True)})
             else:
                 self.send_json_response({'error': '应用未运行'}, status=503)
             return
@@ -986,6 +1040,7 @@ class ReportHandler(SimpleHTTPRequestHandler):
                 content = html_path.read_bytes()
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Length', str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
@@ -1190,6 +1245,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         global _app_instance
+        if urlparse(self.path).path == '/api/sync':
+            self.handle_sync()
+            return
         if self.path.startswith('/api/camera/exercise/'):
             try:
                 if not _app_instance or not hasattr(_app_instance, 'camera'):
@@ -1247,8 +1305,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
                 update = sanitize_config_update(payload)
                 if update.get('camera_away_system_lock') and hasattr(_app_instance, 'secure_lock') and _app_instance.secure_lock.session.error:
                     raise ValueError(_app_instance.secure_lock.session.error)
-                _app_instance.config.update(update)
-                save_config(_app_instance.config)
+                with CONFIG_LOCK:
+                    _app_instance.config.update(update)
+                    save_config(_app_instance.config)
                 self.send_json_response({'success': True})
             except Exception as exc:
                 self.send_json_response({'error': str(exc)}, status=400)
@@ -1309,13 +1368,12 @@ class ReportHandler(SimpleHTTPRequestHandler):
                 new_config = sanitize_config_update(json.loads(body))
 
                 # 加载现有配置并更新
-                config = load_config()
-                config.update(new_config)
-                save_config(config)
-                
-                # 更新运行中的配置
-                if _app_instance:
-                    _app_instance.apply_config(config)
+                with CONFIG_LOCK:
+                    config = load_config()
+                    config.update(new_config)
+                    save_config(config)
+                    if _app_instance:
+                        _app_instance.apply_config(config)
                 
                 self.send_json_response({"success": True, "config": config})
             except Exception as e:
@@ -1323,6 +1381,33 @@ class ReportHandler(SimpleHTTPRequestHandler):
             return
 
         self.send_error(404)
+
+    def handle_sync(self):
+        allowed_hosts = {f'127.0.0.1:{REPORT_PORT}', f'localhost:{REPORT_PORT}'}
+        host = self.headers.get('Host')
+        origin = self.headers.get('Origin')
+        if host not in allowed_hosts or (origin is not None and origin != f'http://{host}'):
+            self.send_json_response({'error': '同步设置只能从本机报告页访问'}, status=403)
+            return
+        sync = getattr(_app_instance, 'device_sync', None)
+        if sync is None:
+            self.send_json_response({'error': '应用未运行'}, status=503)
+            return
+        if self.command == 'POST':
+            if origin != f'http://{host}' or self.headers.get_content_type() != 'application/json':
+                self.send_json_response({'error': '同步设置只能从本机报告页修改'}, status=403)
+                return
+            try:
+                size = int(self.headers.get('Content-Length', 0))
+                if not 0 < size <= 16384:
+                    raise ValueError('同步请求大小无效')
+                payload = json.loads(self.rfile.read(size))
+                with CONFIG_LOCK:
+                    sync.configure(payload)
+            except (ValueError, OSError) as exc:
+                self.send_json_response({'error': str(exc)}, status=400)
+                return
+        self.send_json_response(sync.status())
 
     def build_today(self):
         """构建今日数据摘要（轻量级端点，供报表页 30 秒轮询使用）"""
@@ -1336,22 +1421,17 @@ class ReportHandler(SimpleHTTPRequestHandler):
         detail = ""
         resources = []
 
+        day_data = report_ai_history(today_key).get(today_key, {})
+        if isinstance(day_data, (int, float)):
+            today_seconds = round(day_data, 1)
+        else:
+            today_seconds = round(day_data.get("total", 0), 1)
+            today_tools = {k: round(v, 1) for k, v in day_data.get("tools", {}).items()}
         if _app_instance:
-            today_seconds = round(_app_instance.today_seconds, 1)
-            today_tools = {k: round(v, 1) for k, v in _app_instance.today_tools.items()}
             is_active = _app_instance.is_ai_active
             is_monitoring = _app_instance.is_monitoring
             detail = _app_instance.active_detail
             resources = get_ai_tool_resource_usage()
-        else:
-            history = load_history()
-            day_data = history.get(today_key, {"total": 0, "tools": {}})
-            if isinstance(day_data, (int, float)):
-                today_seconds = round(day_data, 1)
-                today_tools = {}
-            else:
-                today_seconds = round(day_data.get("total", 0), 1)
-                today_tools = {k: round(v, 1) for k, v in day_data.get("tools", {}).items()}
 
         return {
             "date": today_key,
@@ -1375,21 +1455,14 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
         global _app_instance
         config = _app_instance.config.copy() if _app_instance else load_config()
-        history = dict(_app_instance.history) if _app_instance else load_history()
-        today_key = str(date.today())
-
-        # 如果查询的是今天，优先使用实时数据
-        if date_str == today_key and _app_instance:
-            total = round(_app_instance.today_seconds, 1)
-            tools = {k: round(v, 1) for k, v in _app_instance.today_tools.items()}
+        history = report_ai_history(str(date.today()))
+        day_data = history.get(date_str, {})
+        if isinstance(day_data, (int, float)):
+            total = round(day_data, 1)
+            tools = {}
         else:
-            day_data = history.get(date_str, {"total": 0, "tools": {}})
-            if isinstance(day_data, (int, float)):
-                total = round(day_data, 1)
-                tools = {}
-            else:
-                total = round(day_data.get("total", 0), 1)
-                tools = {k: round(v, 1) for k, v in day_data.get("tools", {}).items()}
+            total = round(day_data.get("total", 0), 1)
+            tools = {k: round(v, 1) for k, v in day_data.get("tools", {}).items()}
 
         return {
             "date": date_str,
@@ -1403,17 +1476,10 @@ class ReportHandler(SimpleHTTPRequestHandler):
         """构建多日汇总摘要"""
         global _app_instance
         config = _app_instance.config.copy() if _app_instance else load_config()
-        history = dict(_app_instance.history) if _app_instance else load_history()
         today_obj = date.today()
         today_key = str(today_obj)
+        history = report_ai_history(today_key)
         limit_minutes = config.get("daily_limit_minutes", 180)
-
-        # 确保 history 有实时的今日数据
-        if _app_instance:
-            history[today_key] = {
-                "total": _app_instance.today_seconds,
-                "tools": _app_instance.today_tools,
-            }
 
         # 收集指定天数的数据
         total_seconds = 0
@@ -1469,16 +1535,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
         """按月聚合统计（用于 1-2 年趋势）"""
         global _app_instance
         config = _app_instance.config.copy() if _app_instance else load_config()
-        history = dict(_app_instance.history) if _app_instance else load_history()
         today_obj = date.today()
-        today_key = str(today_obj)
+        history = report_ai_history(str(today_obj))
         limit_seconds = config.get("daily_limit_minutes", 180) * 60
-
-        if _app_instance:
-            history[today_key] = {
-                "total": _app_instance.today_seconds,
-                "tools": _app_instance.today_tools,
-            }
 
         monthly = []
         all_tools = {}
@@ -1551,16 +1610,9 @@ class ReportHandler(SimpleHTTPRequestHandler):
         """按年聚合统计（用于多年趋势）"""
         global _app_instance
         config = _app_instance.config.copy() if _app_instance else load_config()
-        history = dict(_app_instance.history) if _app_instance else load_history()
         today_obj = date.today()
-        today_key = str(today_obj)
+        history = report_ai_history(str(today_obj))
         limit_seconds = config.get("daily_limit_minutes", 180) * 60
-
-        if _app_instance:
-            history[today_key] = {
-                "total": _app_instance.today_seconds,
-                "tools": _app_instance.today_tools,
-            }
 
         yearly = []
         all_tools = {}
@@ -1629,6 +1681,8 @@ class ReportHandler(SimpleHTTPRequestHandler):
 
     def build_report(self):
         global _app_instance
+        today = str(date.today())
+        history = report_ai_history(today)
         status = {
             "is_active": False,
             "is_monitoring": True,
@@ -1639,25 +1693,17 @@ class ReportHandler(SimpleHTTPRequestHandler):
         }
         if _app_instance:
             config = _app_instance.config.copy()
-            history = dict(_app_instance.history)
-            today_tools = dict(_app_instance.today_tools)
             status["is_active"] = _app_instance.is_ai_active
             status["is_monitoring"] = _app_instance.is_monitoring
             status["detail"] = _app_instance.active_detail
-            status["today_seconds"] = _app_instance.today_seconds
-            status["today_tools"] = today_tools
+            status["today_seconds"] = history.get(today, {}).get('total', 0)
+            status["today_tools"] = history.get(today, {}).get('tools', {})
             # 获取资源使用情况
             status["resources"] = get_ai_tool_resource_usage()
-            # 确保 history 有实时的今日数据
-            history[str(date.today())] = {
-                "total": _app_instance.today_seconds,
-                "tools": today_tools,
-            }
         else:
-            history = load_history()
             config = load_config()
         return {"history": history, "config": config, "status": status,
-                "stand_up": load_stand_up_history()}
+                "stand_up": report_standing_history()}
 
     def send_json_response(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')
@@ -1695,6 +1741,9 @@ class AITimeGuardApp(rumps.App):
             quit_button=None,
         )
         self.config = load_config()
+        defaults = {key: DEFAULT_CONFIG[key] for key in SYNC_CONFIG_KEYS}
+        self.device_sync = DeviceSync(CONFIG_DIR, APP_DIR / 'native' / 'SyncCrypto.swift',
+                                      {**defaults, **DEFAULT_EVENT_PREFERENCES})
         self.history = load_history()
         self.today_key = str(date.today())
         today_data = self.history.get(self.today_key, {"total": 0, "tools": {}})
@@ -1884,6 +1933,45 @@ class AITimeGuardApp(rumps.App):
         # 启动定时检测
         self.timer = rumps.Timer(self.on_tick, self.config["check_interval_seconds"])
         self.timer.start()
+
+    def capture_sync_results(self):
+        history = {day: {'total': row.get('total', 0), 'tools': dict(row.get('tools', {}))}
+                   for day, row in self.history.items()}
+        history[self.today_key] = {'total': self.today_seconds, 'tools': dict(self.today_tools)}
+        return {'ai': history, 'events': self.events.snapshot()['history'], 'standing': load_stand_up_history()}
+
+    def sync_preferences(self):
+        return {**{key: self.config[key] for key in SYNC_CONFIG_KEYS}, **self.events.preferences()}
+
+    def apply_sync_preferences(self, desired, expected):
+        updates = sanitize_config_update({key: desired[key] for key in SYNC_CONFIG_KEYS if key in desired})
+        if any(self.config[key] != value for key, value in updates.items()):
+            config = {**self.config, **updates}
+            if config['daily_limit_minutes'] != self.config['daily_limit_minutes']:
+                self.warning_sent = self.limit_warning_sent = False
+            if config['periodic_alert_minutes'] != self.config['periodic_alert_minutes']:
+                self.last_periodic_alert_usage_seconds = self.today_seconds
+            save_config(config)
+            self.apply_config(config)
+            self.countdown_duration_seconds = config['countdown_duration_seconds']
+            self.countdown_duration_minutes = max(1, round(self.countdown_duration_seconds / 60))
+            self.stand_up_interval_minutes = config['stand_up_interval_minutes']
+            self.stand_up_title_mode = config['stand_up_title_mode']
+            self.events.sync_schedule(config['event_schedule_enabled'])
+            self.limit_item.title = f"限额: {format_minutes(config['daily_limit_minutes'])}"
+            self.strict_item.state = config['strict_mode']
+            self.periodic_enabled_item.state = config['periodic_alert_enabled']
+            for item in self.limit_menu.values():
+                if hasattr(item, '_mins'):
+                    item.state = item._mins == config['daily_limit_minutes']
+            for item in self.periodic_menu.values():
+                if hasattr(item, '_mins'):
+                    item.state = item._mins == config['periodic_alert_minutes']
+            for item in self.stand_up_title_mode_submenu.values():
+                if hasattr(item, '_mode'):
+                    item.state = item._mode == config['stand_up_title_mode']
+        if self.events.apply_preferences(desired, expected):
+            self.events_menu_dirty = True
 
     def build_camera_menu(self):
         self.camera_menu = rumps.MenuItem("眨眼检测 · 未开启")
@@ -2103,6 +2191,9 @@ class AITimeGuardApp(rumps.App):
         self.events_menu_dirty = False
 
     def tick_events(self, _):
+        if hasattr(self, 'device_sync'):
+            with CONFIG_LOCK, self.events.lock:
+                self.device_sync.tick(self.capture_sync_results, self.sync_preferences, self.apply_sync_preferences)
         if self.config.get('event_schedule_enabled', False):
             active = self.events.sync_schedule(True)
             if active != self.config.get('work_on_duty', True):

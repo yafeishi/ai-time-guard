@@ -7,8 +7,9 @@
 
 AI Time Guard helps you notice when an AI-assisted coding session has quietly
 become an all-day session. It detects supported desktop apps and terminal tools
-only while they are actively in use, keeps all data on your Mac, and provides a
-dashboard plus a shareable report card.
+only while they are actively in use and provides a dashboard plus a shareable
+report card. Data stays on your Mac by default. You can opt into encrypted sync
+using a private GitHub repository or WebDAV.
 
 ## Highlights
 
@@ -74,6 +75,7 @@ The server listens on `127.0.0.1:19527` and exposes these endpoints:
 | `/api/summary/monthly?months=N` | GET | Monthly aggregation, up to 120 months |
 | `/api/summary/yearly?years=N` | GET | Yearly aggregation, up to 20 years |
 | `/api/config` | GET, POST | Read or update local settings |
+| `/api/sync` | GET, POST | Check or configure multi-device sync from the local dashboard |
 | `/api/generate-image?type=share\|card` | GET | Export a PNG with Playwright |
 
 Example:
@@ -95,6 +97,20 @@ port `19527` to the internet. See [SECURITY.md](SECURITY.md) for details.
 | `~/.ai-time-guard/debug.log` | Local diagnostic log |
 
 Delete the directory to remove all local AI Time Guard data.
+
+### 多设备同步
+
+在每台 Mac 打开「设置… → 多设备同步」，选择相同的同步方式、填写相同的同步位置和同步口令（至少 12 个字符）。首次启用需有 Apple Command Line Tools 来编译本机加密组件。应用运行时约每 3 分钟同步一次，也可以点击「立即同步」。
+
+- **GitHub 私有仓库**：创建一个专用私有仓库，并勾选 **Add README** 初始化默认分支。创建只授权给该仓库的细粒度 Token，仓库权限选择 **Contents: Read and write**。在本机设置中填写仓库名（`owner/repo` 或 GitHub 地址）及 Token。应用检查仓库可见性，并向默认分支写入 `ai-time-guard-v1/<设备ID>.enc`。每台 Mac 只更新自己的加密文件，设置按各设备文件中的修订合并。目录中的 `passphrase-check.enc` 用于校验各设备使用相同的同步口令。
+- **WebDAV**：填写同一个已有的 HTTPS WebDAV 文件夹地址及凭据，例如 NAS 或 Nextcloud 上的文件夹。服务端须支持强 ETag 和条件写入，所有设备共用加密文件 `ai-time-guard-v1.enc`。
+
+- 同步 AI 限额和提醒偏好、主题、工作日时段、事件定义、眨眼目标和离座确认时间。运行中的计时、上下班状态、摄像头开关、设备选择和锁屏行为由各台 Mac 自己控制。新增的同步提醒在其他 Mac 上以未开始状态出现。
+- 报告汇总各台 Mac 的 AI 用时、站立和事件记录、眨眼和练习记录。各设备的用时按本机记账日相加，同时使用两台电脑会各自累计。AI 限额提醒仍按本机用时触发，「重置今日统计」只重置本机的用时。重复同步只更新各设备自己的记录份额。
+- 分别编辑两个设置时会合并；同时编辑同一项设置或同一个提醒时，先后看到的修改以较新修订为准，离线同时修改以设备 ID 打破平局。删除提醒同步到其它设备，历史完成记录继续保留。
+- 本机继续离线记账，连接恢复后补同步。关闭同步会移除本机保存的连接凭据，远程加密文件仍保留在所选存储位置。
+
+同步设计参考 [Magpie 的同步实现](https://usemagpie.ai/docs/sync)。
 
 ## Development
 
@@ -134,7 +150,7 @@ the menu bar service and local API live in `ai_time_guard.py`.
 
 每个事件可设为仅上班期间或全天。下班只停止工作范围事件的提醒；上班为已启动的工作范围事件开始新一轮，全天事件不受影响。同一时刻到期的确认弹窗事件合并显示，可全部确认，也可稍后在各自菜单中分别确认。普通通知需要在菜单或配置页记录完成。
 
-现有倒计时时长迁移为「握力训练」（初始未开始），站立状态和截止时间迁移为「站立活动」；旧站立记录继续保留。统一事件从迁移时起分别记录到点提醒、追提醒和完成次数。事件及记录保存在 `~/.ai-time-guard/events.json`，重启恢复，不包含多设备同步。默认只创建上述两个事件，用药事件需自行确认间隔并开始。
+现有倒计时时长迁移为「握力训练」（初始未开始），站立状态和截止时间迁移为「站立活动」；旧站立记录继续保留。统一事件从迁移时起分别记录到点提醒、追提醒和完成次数。事件及记录保存在 `~/.ai-time-guard/events.json`，重启恢复。默认只创建上述两个事件，用药事件需自行确认间隔并开始。
 
 事件菜单和管理页面支持「全屏专注」。点击全屏开始后启动新一轮，大号显示计时，支持暂停／继续和退出；Esc 退出展示不会取消计时。专注期间暂缓应用弹窗，页面失联后约 15 秒恢复提醒。单次倒计时到点记录本轮完成，重复事件需要实际完成后确认。此功能不锁定系统，也不屏蔽其他应用的通知。
 

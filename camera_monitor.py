@@ -440,14 +440,21 @@ class CameraService:
             return {'frames': [frame.copy() for frame in self.diagnostic_frames if now-frame['time'] <= 30],
                     'status': self.status, 'session_blinks': self.signals.session_blinks}
 
-    def blink_details(self, selected_date=None, page=1):
+    def blink_details(self, selected_date=None, page=1, remote_rows=(), remote_daily=()):
         with self.lock:
-            result = self.blink_history.read(selected_date, page)
+            result = self.blink_history.read(selected_date, page, remote_rows)
             if result['date'] == self.signals.day:
                 result['daily_total'] = {'blinks': self.signals.total_blinks,
                                          'observed_seconds': round(self.signals.total_observed, 1)}
             else:
                 result['daily_total'] = self.history.get(result['date'], {'blinks': 0, 'observed_seconds': 0})
+            if remote_daily:
+                daily = result['daily_total'].copy()
+                for source in remote_daily:
+                    remote = source.get(result['date'], {})
+                    for key in ('blinks', 'observed_seconds', 'blink_exercises'):
+                        daily[key] = daily.get(key, 0) + remote.get(key, 0)
+                result['daily_total'] = daily
             return result
 
     def list_devices(self):

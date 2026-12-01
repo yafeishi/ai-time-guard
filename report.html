@@ -1074,6 +1074,28 @@
 
 <section id="eventManager" class="event-workspace">
   <div class="workspace-toolbar"><div><h3>我的提醒</h3><p>让日常的小事，按自己的节奏发生。</p></div><div class="toolbar-actions"><button class="event-button" id="completionOpen" type="button">完成明细</button><button class="event-button primary" id="eventAdd" type="button">＋ 新建提醒</button></div></div>
+<details class="camera-panel" id="syncPanel">
+  <summary><span>多设备同步</span><span class="camera-state" id="syncState">读取中</span></summary>
+  <p class="editor-help">在每台 Mac 使用相同的同步位置和口令。偏好设置、AI 用时、完成记录和眨眼统计会先在本机加密。</p>
+  <form id="syncForm">
+    <div class="camera-fields">
+      <label for="syncProvider">同步方式<select id="syncProvider"><option value="github">GitHub 私有仓库</option><option value="webdav">WebDAV</option></select></label>
+      <label for="syncRepository" data-sync-provider="github">GitHub 仓库<input id="syncRepository" placeholder="owner/repo" autocomplete="off" required></label>
+      <label for="syncToken" data-sync-provider="github">GitHub Token<input id="syncToken" type="password" autocomplete="off" required></label>
+      <label for="syncUrl" data-sync-provider="webdav" hidden>WebDAV 文件夹<input id="syncUrl" type="url" placeholder="https://nas.example.com/dav/" required disabled></label>
+      <label for="syncUsername" data-sync-provider="webdav" hidden>WebDAV 用户名<input id="syncUsername" autocomplete="username" disabled></label>
+      <label for="syncPassword" data-sync-provider="webdav" hidden>WebDAV 密码<input id="syncPassword" type="password" autocomplete="current-password" disabled></label>
+      <label for="syncPassphrase">同步口令<input id="syncPassphrase" type="password" minlength="12" required autocomplete="off"></label>
+    </div>
+    <div class="camera-actions">
+      <button type="submit" class="event-button primary" id="syncEnable" disabled>启用同步</button>
+      <button type="button" class="event-button" id="syncNow" hidden>立即同步</button>
+      <button type="button" class="event-button" id="syncDisable" hidden>关闭同步</button>
+    </div>
+  </form>
+  <p class="event-feedback" id="syncFeedback" role="status"></p>
+  <p class="editor-help" id="syncDevice" hidden></p>
+</details>
 <details class="camera-panel" id="cameraPanel">
   <summary><span>摄像头辅助</span><span class="camera-state" id="cameraState">未开启</span></summary>
   <p class="editor-help">在本机检测眨眼与是否离座。不保存照片或视频；摄像头组件由系统禁止网络连接，画面仅在本机内存中处理。启用时摄像头指示灯会亮起。</p>
@@ -2885,6 +2907,133 @@ moduleSections.forEach(section => { if (section) moduleLayoutObserver.observe(se
 scheduleModuleNavigation();
 document.addEventListener('click',event=>{if(!event.target.closest('.event-more'))document.querySelectorAll('.event-more[open]').forEach(menu=>menu.open=false);});
 loadEvents();setInterval(()=>{if(!document.hidden)loadEvents();},5000);
+const syncPanel = document.getElementById('syncPanel');
+const syncForm = document.getElementById('syncForm');
+const syncState = document.getElementById('syncState');
+const syncFeedback = document.getElementById('syncFeedback');
+const syncDevice = document.getElementById('syncDevice');
+const syncProvider = document.getElementById('syncProvider');
+const syncEnable = document.getElementById('syncEnable');
+const syncNow = document.getElementById('syncNow');
+const syncDisable = document.getElementById('syncDisable');
+const syncRestartMessage = '当前运行的 AI Time Guard 只支持 WebDAV。请从菜单栏退出应用，再重新打开。';
+let syncBusy = false;
+let syncInitialized = false;
+let syncRequestNumber = 0;
+let displayedSync = null;
+let syncStatus = null;
+let syncFormError = '';
+
+function renderSyncProvider() {
+  for (const field of syncForm.querySelectorAll('[data-sync-provider]')) {
+    field.hidden = field.dataset.syncProvider !== syncProvider.value;
+    field.querySelector('input').disabled = field.hidden;
+  }
+}
+
+function syncProviderError() {
+  if (!syncStatus) return '';
+  const supported = syncStatus.supported_providers || (syncStatus.provider ? ['github', 'webdav'] : ['webdav']);
+  return supported.includes(syncProvider.value) ? '' : syncRestartMessage;
+}
+
+function renderSyncFeedback(requestError = '') {
+  const providerError = syncProviderError();
+  const error = providerError || syncFormError || requestError || syncStatus?.error;
+  syncFeedback.textContent = error || (syncStatus?.last_sync
+    ? '上次同步 ' + new Date(syncStatus.last_sync * 1000).toLocaleString()
+    : syncStatus?.enabled ? '等待同步' : '');
+  syncFeedback.classList.toggle('error', Boolean(error));
+  syncEnable.disabled = syncBusy || !syncStatus || Boolean(providerError);
+  syncDisable.disabled = syncBusy;
+  syncNow.disabled = syncBusy || Boolean(syncStatus?.running);
+}
+
+async function updateSync(payload) {
+  const request = ++syncRequestNumber;
+  try {
+    const options = payload ? {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)} : {};
+    const response = await fetch('/api/sync', {...options, cache: 'no-store'});
+    const data = await response.json();
+    if (request !== syncRequestNumber) return;
+    if (!response.ok) {
+      const oldBackend = payload?.provider === 'github' && data.error?.includes('WebDAV');
+      throw Error(oldBackend ? syncRestartMessage : data.error || '无法读取同步状态');
+    }
+    syncStatus = data;
+    if (!syncInitialized || payload?.action === 'enable') {
+      syncProvider.value = data.provider || (data.enabled ? 'webdav' : syncProvider.value);
+      document.getElementById('syncRepository').value = data.repository || '';
+      document.getElementById('syncUrl').value = data.url || '';
+      document.getElementById('syncUsername').value = data.username || '';
+      renderSyncProvider();
+      syncInitialized = true;
+    }
+    if (payload?.action === 'enable' || payload?.action === 'disable') {
+      document.getElementById('syncToken').value = '';
+      document.getElementById('syncPassword').value = '';
+      document.getElementById('syncPassphrase').value = '';
+    }
+    syncEnable.textContent = data.enabled ? '保存连接设置' : '启用同步';
+    syncNow.hidden = syncDisable.hidden = !data.enabled;
+    syncState.textContent = data.running ? '同步中' : data.error ? '同步失败' : data.enabled ? '已启用' : '未开启';
+    syncDevice.hidden = data.provider !== 'github' || !data.device_id;
+    syncDevice.textContent = syncDevice.hidden ? '' : '本机设备 ID · ' + data.device_id;
+    renderSyncFeedback();
+    if (data.last_sync !== displayedSync) {
+      const fresh = await fetchData();
+      if (fresh && request === syncRequestNumber) {
+        displayedSync = data.last_sync;
+        latestData = fresh;
+        applyTheme(fresh.report.config.theme || 'dark');
+        render(fresh);
+      }
+    }
+  } catch (error) {
+    if (request !== syncRequestNumber) return;
+    if (payload) syncFormError = error.message;
+    renderSyncFeedback(error.message);
+  }
+}
+
+async function submitSync(payload) {
+  if (syncBusy) return;
+  syncBusy = true;
+  syncFormError = '';
+  renderSyncFeedback();
+  try {
+    await updateSync(payload);
+  } finally {
+    syncBusy = false;
+    renderSyncFeedback();
+  }
+}
+
+syncForm.addEventListener('submit', event => {
+  event.preventDefault();
+  if (syncEnable.disabled) return;
+  const connection = syncProvider.value === 'github'
+    ? {repository: document.getElementById('syncRepository').value, token: document.getElementById('syncToken').value}
+    : {url: document.getElementById('syncUrl').value, username: document.getElementById('syncUsername').value,
+      password: document.getElementById('syncPassword').value};
+  submitSync({action: 'enable', provider: syncProvider.value,
+    passphrase: document.getElementById('syncPassphrase').value, ...connection});
+});
+syncProvider.addEventListener('change', () => {
+  renderSyncProvider();
+  renderSyncFeedback();
+});
+syncForm.addEventListener('input', () => {
+  syncFormError = '';
+  renderSyncFeedback();
+});
+syncNow.addEventListener('click', () => submitSync({action: 'now'}));
+syncDisable.addEventListener('click', () => submitSync({action: 'disable'}));
+syncPanel.addEventListener('toggle', () => { if (syncPanel.open && !syncBusy) updateSync(); });
+updateSync();
+setInterval(() => { if (!document.hidden && !syncBusy) updateSync(); }, 3000);
+
 let blinkHistoryPage=1,blinkHistoryPages=1,blinkHistoryRequest=0;
 const blinkDate=document.getElementById('blinkHistoryDate');
 blinkDate.value=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());

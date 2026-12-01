@@ -24,6 +24,14 @@ def activity_schedule_state(now=None):
     return active, boundary.isoformat()
 
 
+EVENT_FIELDS = ('name', 'seconds', 'mode', 'scope', 'retry', 'notification')
+GRIP_EVENT_ID = 'grip-training'
+DEFAULT_EVENT_PREFERENCES = {
+    'event:standing': dict(name='站立活动', seconds=2700, mode='completion', scope='work', retry=300, notification='modal'),
+    'event:' + GRIP_EVENT_ID: dict(name='握力训练', seconds=180, mode='once', scope='all', retry=300, notification='modal'),
+}
+
+
 class EventReminders:
     def __init__(self, path, config):
         self.path = Path(path)
@@ -39,10 +47,63 @@ class EventReminders:
                 standing.update(pending=True, due=(config.get('stand_up_last_reminder_time') or now) + 300)
             if config.get('stand_up_pause_until'):
                 standing.update(state='snoozed', due=config['stand_up_pause_until'])
-            self.data = {'events': [self.new_event('握力训练', config.get('countdown_duration_seconds', 180) / 60, 'once', 'all'), standing], 'history': []}
+            grip = self.new_event('握力训练', config.get('countdown_duration_seconds', 180) / 60, 'once', 'all')
+            grip['id'] = GRIP_EVENT_ID
+            self.data = {'events': [grip, standing], 'history': []}
             self.save()
+        self._migrate_grip_id()
         self.merge_legacy_standing_history()
         self.sync_schedule(config.get("event_schedule_enabled", False))
+
+    def _migrate_grip_id(self):
+        # Older installs generated a UUID for the built-in grip reminder.
+        if self.data.get('stable_grip_id'):
+            return
+        events = self.data['events']
+        if not any(event['id'] == GRIP_EVENT_ID for event in events):
+            grip = next((event for event in events if event['name'] == '握力训练' and event['mode'] == 'once'), None)
+            if grip is not None:
+                old_id = grip['id']
+                grip['id'] = GRIP_EVENT_ID
+                for row in self.data['history']:
+                    if row['event_id'] == old_id:
+                        row['event_id'] = GRIP_EVENT_ID
+        self.data['stable_grip_id'] = True
+        self.save()
+
+    def preferences(self):
+        with self.lock:
+            return {'event:' + event['id']: {field: event[field] for field in EVENT_FIELDS}
+                    for event in self.data['events']}
+
+    def apply_preferences(self, desired, expected):
+        with self.lock:
+            current = self.preferences()
+            updates = {key[6:]: value for key, value in desired.items()
+                       if key.startswith('event:') and value != current.get(key)
+                       and current.get(key) == expected.get(key)}
+            if not updates:
+                return False
+            definitions = {}
+            for event_id, value in updates.items():
+                if value is not None:
+                    event = self.new_event(value['name'], value['seconds'] / 60, value['mode'],
+                                           value['scope'], value['retry'] / 60, value['notification'])
+                    definitions[event_id] = {field: event[field] for field in EVENT_FIELDS}
+            events = []
+            for event in self.data['events']:
+                event_id = event['id']
+                if event_id in updates:
+                    if updates.pop(event_id) is None:
+                        continue
+                    event.update(definitions[event_id])
+                events.append(event)
+            for event_id, value in updates.items():
+                if value is not None:
+                    events.append(dict(id=event_id, state='idle', pending=False, due=None, **definitions[event_id]))
+            self.data['events'] = events
+            self.save()
+            return True
 
     def sync_schedule(self, enabled=True, now=None):
         now = time.time() if now is None else now
@@ -217,7 +278,7 @@ class EventReminders:
                     action = 'complete'
                 if action == 'edit':
                     fresh = self.new_event(**config)
-                    for key in ('name', 'seconds', 'mode', 'scope', 'retry', 'notification'):
+                    for key in EVENT_FIELDS:
                         event[key] = fresh[key]
                 elif action == 'delete':
                     self.data['events'].remove(event)
